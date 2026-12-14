@@ -1,9 +1,39 @@
 from flask import Flask, request, jsonify, render_template_string, Response, stream_with_context
-import requests, os
+import requests, os, sqlite3
 from dotenv import load_dotenv
 
 load_dotenv()
 app = Flask(__name__)
+
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "candles.db")
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute('''
+            CREATE TABLE IF NOT EXISTS candles (
+                symbol TEXT NOT NULL,
+                time INTEGER NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                PRIMARY KEY(symbol, time)
+            )
+        ''')
+
+init_db()
+
+
+def save_candle(symbol, candle):
+    with sqlite3.connect(DB_PATH) as db:
+        db.execute(
+            """INSERT OR REPLACE INTO candles
+            (symbol, time, open, high, low, close)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (symbol, candle["time"], candle["open"],
+             candle["high"], candle["low"], candle["close"])
+        )
 
 API = "https://otcfeed.com/v1"
 KEY = os.getenv("OTCFEED_API_KEY", "")
@@ -109,6 +139,12 @@ body.cinema-mode #cinemaBtn {
 <h3 class="gold">QUOTEX OTC CANDLE CHART</h3>
 <div id="chart"></div>
 <p id="estimate" style="color:#e9bd55;font-weight:bold">NEXT CANDLE EST. POWER: --</p>
+<div id="smartPower" style="background:#151515;border:1px solid #c9a34a;border-radius:10px;padding:14px;margin:12px 0;text-align:center">
+ <h3 style="color:#e9bd55;margin:4px">RASHI SMART POWER</h3>
+ <div id="smartDirection" style="font-size:25px;font-weight:bold;color:#aaa">WAITING...</div>
+ <div id="smartValue" style="color:#fff;font-size:20px;margin-top:8px">POWER: --</div>
+ <div id="smartScore" style="color:#e9bd55;margin-top:6px">SIGNAL SCORE: --</div>
+</div>
 <p id="price">Price: Loading...</p>
 <p id="status">Connecting...</p>
 <button onclick="refreshChart()">Refresh Chart</button>
@@ -178,8 +214,9 @@ let lastPowerCandles=[];
 function calculatePower(c){
   const range=Math.max(c.high-c.low,0);
   const body=Math.abs(c.close-c.open);
-  if(range===0)return 200;
-  return Math.min(10000,Math.max(200,Math.round(200+(body/range)*9800)));
+  if(range===0)return 1000;
+  const raw=1000+(body/range)*9000;
+  return Math.min(10000,Math.max(1000,Math.round(raw/500)*500));
 }
 
 
@@ -219,6 +256,129 @@ function updateTrendRibbon(candles){
   }
 }
 
+
+async function smartPredict(candles){
+  const direction=document.getElementById('smartDirection');
+  const value=document.getElementById('smartValue');
+  const scoreBox=document.getElementById('smartScore');
+
+  try {
+    const symbol=document.getElementById('symbol').value;
+    const response=await fetch('/api/ai_predict?symbol='+encodeURIComponent(symbol));
+    const ai=await response.json();
+
+    if(response.ok && ai.direction){
+      direction.textContent=ai.direction;
+      direction.style.color=ai.direction==='GREEN'?'#16c784':
+        ai.direction==='RED'?'#ea3943':'#e9bd55';
+      value.textContent='AI MODEL: '+ai.direction;
+      scoreBox.textContent='MODEL SCORES — GREEN: '+ai.green_score+
+        '% | RED: '+ai.red_score+'%';
+      document.getElementById('estimate').textContent=
+        'AI NEXT CANDLE: '+ai.direction;
+      return;
+    }
+  } catch(e) {
+    console.error('AI prediction error:',e);
+  }
+
+  if(!candles || candles.length<50){
+    direction.textContent='WAITING FOR DATA';
+    value.textContent='POWER: --';
+    scoreBox.textContent='Need at least 50 candles';
+    return;
+  }
+
+  const data=candles.slice(-300);
+  const closes=data.map(c=>c.close);
+
+  function ema(period){
+    const k=2/(period+1);
+    let v=closes[0];
+    for(let i=1;i<closes.length;i++)
+      v=closes[i]*k+v*(1-k);
+    return v;
+  }
+
+  const e9=ema(9),e21=ema(21),e50=ema(50);
+  const last=data[data.length-1];
+  const recent=data.slice(-14);
+  const ranges=recent.map(c=>Math.max(c.high-c.low,0));
+  const avgRange=ranges.reduce((a,b)=>a+b,0)/ranges.length;
+
+  let gains=0,losses=0;
+  for(let i=closes.length-14;i<closes.length;i++){
+    const change=closes[i]-closes[i-1];
+    if(change>0)gains+=change;
+    else losses-=change;
+  }
+  const rs=losses===0?100:gains/Math.max(losses,1e-12);
+  const rsi=100-(100/(1+rs));
+
+  const momentum=last.close-data[Math.max(0,data.length-6)].close;
+  let pressure=0;
+  recent.forEach(c=>{
+    const range=Math.max(c.high-c.low,1e-12);
+    pressure+=(c.close-c.open)/range;
+  });
+  pressure/=recent.length;
+
+  const range=Math.max(last.high-last.low,1e-12);
+  const lowerWick=Math.min(last.open,last.close)-last.low;
+  const upperWick=last.high-Math.max(last.open,last.close);
+  const rejection=(lowerWick-upperWick)/range;
+
+  let bull=0,bear=0;
+  if(e9>e21)bull+=2;else bear+=2;
+  if(e21>e50)bull+=2;else bear+=2;
+  if(momentum>0)bull+=2;else if(momentum<0)bear+=2;
+  if(rsi>=52 && rsi<=70)bull+=1.5;
+  if(rsi<=48 && rsi>=30)bear+=1.5;
+  if(pressure>0.15)bull+=2;
+  if(pressure< -0.15)bear+=2;
+  if(rejection>0.25)bull+=1;
+  if(rejection< -0.25)bear+=1;
+
+  const nearestSupport=snrLevels
+    .filter(z=>z.type==='support' && z.price<=last.close)
+    .sort((a,b)=>b.price-a.price)[0];
+  const nearestResistance=snrLevels
+    .filter(z=>z.type==='resistance' && z.price>=last.close)
+    .sort((a,b)=>a.price-b.price)[0];
+
+  if(nearestSupport && last.close-nearestSupport.price<=avgRange*1.5)
+    bull+=1;
+  if(nearestResistance && nearestResistance.price-last.close<=avgRange*1.5)
+    bear+=1;
+
+  const total=bull+bear;
+  const edge=Math.abs(bull-bear);
+  const signalScore=total?Math.round(edge/total*100):0;
+
+  let result='NO TRADE';
+  let color='#e9bd55';
+  if(bull>=8 && bull-bear>=3){
+    result='GREEN';
+    color='#16c784';
+  }else if(bear>=8 && bear-bull>=3){
+    result='RED';
+    color='#ea3943';
+  }
+
+  const strength=Math.min(1,edge/8);
+  const rawPower=1000+strength*9000;
+  const power=Math.max(1000,Math.min(10000,Math.round(rawPower/500)*500));
+
+  direction.textContent=result;
+  direction.style.color=color;
+  value.textContent='EST. NEXT POWER: '+power;
+  scoreBox.textContent='SIGNAL SCORE: '+signalScore+
+    '% | RSI: '+rsi.toFixed(1)+' | EMA 9/21/50';
+
+  document.getElementById('estimate').textContent=
+    'NEXT CANDLE EST. POWER: '+power+' | '+result;
+}
+
 function updateCandlePower(candles){
   lastPowerCandles=candles;
 
@@ -252,13 +412,6 @@ function updateCandlePower(candles){
     powerOverlay.appendChild(label);
   });
 
-  const recent=candles.slice(-5).map(calculatePower);
-  const estimate=Math.round(
-    recent.reduce((a,b)=>a+b,0)/recent.length
-  );
-
-  document.getElementById('estimate').textContent=
-    'NEXT CANDLE EST. POWER: '+estimate;
 }
 
 
@@ -455,6 +608,7 @@ function startLiveStream(){
    const previousRange=chart.timeScale().getVisibleLogicalRange();
    series.update(candle);
    if(candle.time>lastCandleTime){
+    smartPredict(lastPowerCandles);
     lastCandleTime=candle.time;
     const span=previousRange ? previousRange.to-previousRange.from : 60;
     const center=series.data().length-1;
@@ -470,6 +624,7 @@ function startLiveStream(){
     lastPowerCandles.push(candle);
    }
    updateSNR(lastPowerCandles);
+   updateCandlePower(lastPowerCandles);
    document.getElementById('price').textContent='Latest Close: '+candle.close;
    document.getElementById('status').textContent='LIVE STREAM | '+new Date().toLocaleTimeString();
   }catch(e){console.error('Stream data error:',e);}
@@ -507,16 +662,10 @@ def home():
 
         all_symbols = r.json().get("symbols", [])
 
-        working_symbols = [
-            "AUDCAD_otc", "AUDCHF_otc", "AUDJPY_otc",
-            "AUDNZD_otc", "AUDUSD_otc"
-        ]
-
         symbols = [
             s for s in all_symbols
             if s.get("broker") == "quotex"
             and s.get("market") == "otc"
-            and s.get("symbol") in working_symbols
         ]
 
     except requests.RequestException:
@@ -532,6 +681,62 @@ def home():
     )
 
 
+
+@app.route("/api/ai_predict")
+def ai_predict():
+    import json, math
+
+    symbol = request.args.get("symbol", "AUDNZD_otc")
+
+    try:
+        with open("ai_model.json") as f:
+            model = json.load(f)
+
+        with sqlite3.connect(DB_PATH) as db:
+            rows = db.execute("""
+                SELECT time, open, high, low, close
+                FROM candles WHERE symbol=?
+                ORDER BY time DESC LIMIT 21
+            """, (symbol,)).fetchall()
+
+        rows.reverse()
+        if len(rows) < 21:
+            return jsonify({"error": "Need at least 21 candles"}), 400
+
+        t,o,h,l,c = rows[-1]
+        closes = [x[4] for x in rows]
+        rng = max(h-l, 1e-12)
+        avg_range = sum(x[2]-x[3] for x in rows[-21:])/21
+
+        values = [
+            (c-o)/rng,
+            (h-max(o,c))/rng,
+            (min(o,c)-l)/rng,
+            (c-closes[-2])/max(abs(closes[-2]),1e-12),
+            (c-closes[-6])/max(abs(closes[-6]),1e-12),
+            (c-closes[-11])/max(abs(closes[-11]),1e-12),
+            (h-l)/max(avg_range,1e-12),
+            (c-sum(closes[-5:])/5)/max(abs(c),1e-12),
+            (c-sum(closes)/len(closes))/max(abs(c),1e-12)
+        ]
+
+        x = [(v-m)/sd for v,m,sd in zip(values,model["means"],model["stds"])]
+        z = model["bias"] + sum(a*b for a,b in zip(model["weights"],x))
+        prob = 1/(1+math.exp(-max(-30,min(30,z))))
+
+        direction = "GREEN" if prob >= 0.58 else "RED" if prob <= 0.42 else "NO TRADE"
+
+        return jsonify({
+            "symbol": symbol,
+            "direction": direction,
+            "green_score": round(prob*100,2),
+            "red_score": round((1-prob)*100,2)
+        })
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/candles")
 def candles():
     if not KEY:
@@ -542,14 +747,6 @@ def candles():
 
     if tf not in TIMEFRAMES:
         return jsonify({"error": "Invalid timeframe"}), 400
-
-    allowed_symbols = [
-        "AUDCAD_otc", "AUDCHF_otc", "AUDJPY_otc",
-        "AUDNZD_otc", "AUDUSD_otc"
-    ]
-
-    if symbol not in allowed_symbols:
-        return jsonify({"error": "Symbol not allowed"}), 400
 
     try:
         r = requests.get(
@@ -585,6 +782,9 @@ def candles():
 
         valid_candles.sort(key=lambda c: c["time"])
 
+        for candle in valid_candles:
+            save_candle(symbol, candle)
+
         return jsonify({"candles": valid_candles})
 
     except requests.RequestException as e:
@@ -594,10 +794,6 @@ def candles():
 @app.route("/api/stream")
 def live_stream():
     symbol = request.args.get("symbol", "AUDNZD_otc")
-    allowed_symbols = ["AUDCAD_otc", "AUDCHF_otc", "AUDJPY_otc", "AUDNZD_otc", "AUDUSD_otc"]
-    if symbol not in allowed_symbols:
-        return jsonify({"error": "Symbol not allowed"}), 400
-
     def generate():
         import time
         while True:
@@ -612,6 +808,18 @@ def live_stream():
                     r.raise_for_status()
                     for line in r.iter_lines(decode_unicode=True):
                         if line and line.startswith("data:"):
+                            try:
+                                import json
+                                candle = json.loads(line[5:].strip())
+                                save_candle(symbol, {
+                                    "time": int(candle["time"]),
+                                    "open": float(candle["open"]),
+                                    "high": float(candle["high"]),
+                                    "low": float(candle["low"]),
+                                    "close": float(candle["close"])
+                                })
+                            except (ValueError, TypeError, KeyError):
+                                pass
                             yield line + "\n\n"
             except requests.RequestException:
                 yield ": reconnecting\n\n"
